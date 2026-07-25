@@ -1028,7 +1028,6 @@ impl MultiProvider {
                 Ok(())
             }
             ActiveProvider::OpenRouter => {
-                self.clear_active_openai_compatible_profile();
                 // Decide whether the slot must be rebound to the real
                 // OpenRouter API-key runtime. Rebinding repairs a slot left
                 // flavored as a *known catalog profile* runtime by startup
@@ -1040,6 +1039,15 @@ impl MultiProvider {
                 // legitimately: its model IDs are provider-local and must not
                 // be re-routed through OpenRouter (or fail outright because no
                 // OPENROUTER_API_KEY is configured).
+                //
+                // Every fallible step below (runtime construction, model
+                // resolution) must run and succeed *before* any shared state
+                // is mutated. Clearing `active_openai_compatible_profile`
+                // (or installing a rebuilt runtime) up front would discard a
+                // previously-working named/compatible profile if the switch
+                // to OpenRouter subsequently fails, e.g. because
+                // OPENROUTER_API_KEY is missing (issue #534, a failure-path
+                // regression of #278).
                 let needs_rebind = match self.openrouter_provider().as_deref() {
                     None => true,
                     Some(provider) => {
@@ -1060,22 +1068,33 @@ impl MultiProvider {
                                 .unwrap_or(false)
                     }
                 };
-                if needs_rebind {
-                    let provider = external::instantiate_openrouter_runtime(
+                let rebuilt_provider = if needs_rebind {
+                    Some(external::instantiate_openrouter_runtime(
                         external::OpenRouterRuntimeSpec::OpenRouterApiKey,
-                    )?;
-                    *self
-                        .openrouter
-                        .write()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(provider);
-                }
+                    )?)
+                } else {
+                    None
+                };
 
-                let Some(openrouter) = self.openrouter_provider() else {
+                let target = rebuilt_provider
+                    .clone()
+                    .or_else(|| self.openrouter_provider());
+                let Some(openrouter) = target else {
                     anyhow::bail!(
                         "OpenRouter/OpenAI-compatible credentials not available. Set the configured API key or run `jcode login --provider openrouter` first."
                     );
                 };
                 openrouter.set_model(model)?;
+
+                // Only now that the target runtime has been resolved and
+                // validated do we mutate shared orchestrator state.
+                if let Some(provider) = rebuilt_provider {
+                    *self
+                        .openrouter
+                        .write()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(provider);
+                }
+                self.clear_active_openai_compatible_profile();
                 self.set_active_provider(ActiveProvider::OpenRouter);
                 Ok(())
             }

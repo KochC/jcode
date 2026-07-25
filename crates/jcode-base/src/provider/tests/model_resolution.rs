@@ -1066,6 +1066,103 @@ input = ["image"]
 }
 
 #[test]
+fn test_failed_openrouter_switch_preserves_active_named_profile() {
+    // Issue #534: a failed switch from a named OpenAI-compatible profile to
+    // the real OpenRouter aggregator must not clear the previously-active
+    // named profile. `clear_active_openai_compatible_profile` used to run
+    // before the target OpenRouter runtime was constructed/validated, so a
+    // missing OPENROUTER_API_KEY discarded the still-working profile.
+    with_clean_provider_test_env(|| {
+        let jcode_home = std::env::var_os("JCODE_HOME").expect("test JCODE_HOME should be set");
+        std::fs::write(
+            std::path::PathBuf::from(jcode_home).join("config.toml"),
+            r#"
+[provider]
+default_provider = "my-gateway"
+default_model = "vendor/my-model"
+
+[providers.my-gateway]
+type = "openai-compatible"
+base_url = "https://example.com/proxy/openai"
+auth = "none"
+default_model = "vendor/my-model"
+
+[[providers.my-gateway.models]]
+id = "vendor/my-model"
+"#,
+        )
+        .expect("write test config.toml");
+        crate::config::invalidate_config_cache();
+
+        let provider = MultiProvider {
+            claude: RwLock::new(None),
+            anthropic: RwLock::new(None),
+            openai: RwLock::new(None),
+            copilot_api: RwLock::new(None),
+            antigravity: RwLock::new(None),
+            gemini: RwLock::new(None),
+            cursor: RwLock::new(None),
+            bedrock: RwLock::new(None),
+            openrouter: RwLock::new(None),
+            openai_compatible_profiles: RwLock::new(std::collections::HashMap::new()),
+            active_openai_compatible_profile: RwLock::new(None),
+            active: RwLock::new(ActiveProvider::Claude),
+            use_claude_cli: false,
+            startup_notices: RwLock::new(Vec::new()),
+            initial_provider: None,
+            routes_memo: std::sync::Mutex::new(None),
+            post_auth_refreshes_pending: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        };
+
+        // Activate the named profile, mirroring the picker flow.
+        provider
+            .set_model("my-gateway:vendor/my-model")
+            .expect("named profile model spec must be selectable");
+        assert_eq!(provider.active_provider(), ActiveProvider::OpenRouter);
+        assert_eq!(provider.model(), "vendor/my-model");
+        assert_eq!(
+            provider
+                .active_openai_compatible_profile
+                .read()
+                .unwrap()
+                .clone(),
+            Some("my-gateway".to_string())
+        );
+
+        // No OPENROUTER_API_KEY is configured (with_clean_provider_test_env
+        // clears it), so a structured switch to the real OpenRouter runtime
+        // must fail...
+        let selection = jcode_provider_core::RouteSelection {
+            model: "some/openrouter-model".to_string(),
+            runtime_key: jcode_provider_core::RuntimeKey::OpenRouter,
+            api_method: "openrouter".to_string(),
+            provider_label: "OpenRouter".to_string(),
+            detail: String::new(),
+        };
+        let err = provider
+            .set_route_selection(&selection)
+            .expect_err("switch to OpenRouter must fail without OPENROUTER_API_KEY");
+        assert!(
+            err.to_string().contains("OPENROUTER_API_KEY") || err.to_string().contains("OpenRouter"),
+            "unexpected error message: {err}"
+        );
+
+        // ...and the previously-active named profile must remain untouched.
+        assert_eq!(provider.active_provider(), ActiveProvider::OpenRouter);
+        assert_eq!(provider.model(), "vendor/my-model");
+        assert_eq!(
+            provider
+                .active_openai_compatible_profile
+                .read()
+                .unwrap()
+                .clone(),
+            Some("my-gateway".to_string()),
+            "a failed switch must preserve the active named profile"
+        );
+    });
+}
+
+#[test]
 fn test_config_default_provider_deepseek_applies_without_openrouter_key() {
     // Issue #448: `default_provider = "deepseek"` + `default_model =
     // "deepseek-v4-pro"` with only DEEPSEEK_API_KEY set must bind the DeepSeek
